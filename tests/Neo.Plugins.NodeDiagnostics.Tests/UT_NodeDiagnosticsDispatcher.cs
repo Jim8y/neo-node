@@ -291,6 +291,57 @@ public class UT_NodeDiagnosticsDispatcher
     }
 
     [TestMethod]
+    public async Task SendConsensusStallIfNeededAsync_RetriesOnlyFailedSink()
+    {
+        var handler = new PerEndpointHttpMessageHandler(request =>
+            request.RequestUri!.AbsolutePath == "/bad"
+                ? HttpStatusCode.Unauthorized
+                : HttpStatusCode.Accepted);
+        using var client = new HttpClient(handler);
+        var settings = NodeDiagnosticsSettings.Create(
+            sinks:
+            [
+                new NodeDiagnosticsSinkSettings(
+                    "notifications",
+                    NodeDiagnosticsSinkKind.Notification,
+                    NodeDiagnosticsProvider.CustomWebhook,
+                    new Uri("https://notify.example/ok")),
+                new NodeDiagnosticsSinkSettings(
+                    "custom-errors",
+                    NodeDiagnosticsSinkKind.ErrorCollector,
+                    NodeDiagnosticsProvider.CustomWebhook,
+                    new Uri("https://collector.example/bad"))
+            ],
+            consensusStallThresholdSeconds: 60,
+            maxRetries: 0);
+        using var dispatcher = new NodeDiagnosticsDispatcher(settings, client);
+        var now = DateTimeOffset.UtcNow;
+        dispatcher.RecordBlockPersisted(100, now - TimeSpan.FromSeconds(121));
+
+        for (var tick = 0; tick < 10; tick++)
+        {
+            var sent = await dispatcher.SendConsensusStallIfNeededAsync(now.AddSeconds(tick), CancellationToken.None);
+            Assert.IsFalse(sent);
+        }
+
+        Assert.AreEqual(1, handler.CountFor("/ok"));
+        Assert.AreEqual(10, handler.CountFor("/bad"));
+
+        // Once the failing sink recovers, only that sink receives the retry.
+        handler.StatusSelector = _ => HttpStatusCode.Accepted;
+        Assert.IsTrue(await dispatcher.SendConsensusStallIfNeededAsync(now.AddSeconds(11), CancellationToken.None));
+        Assert.IsFalse(await dispatcher.SendConsensusStallIfNeededAsync(now.AddSeconds(12), CancellationToken.None));
+        Assert.AreEqual(1, handler.CountFor("/ok"));
+        Assert.AreEqual(11, handler.CountFor("/bad"));
+
+        // Advancing to a new block height resets per-sink tracking.
+        dispatcher.RecordBlockPersisted(101, now.AddSeconds(13));
+        Assert.IsTrue(await dispatcher.SendConsensusStallIfNeededAsync(now.AddSeconds(135), CancellationToken.None));
+        Assert.AreEqual(2, handler.CountFor("/ok"));
+        Assert.AreEqual(12, handler.CountFor("/bad"));
+    }
+
+    [TestMethod]
     public async Task SendEventsAsync_SkipsEventsBelowSinkSeverity()
     {
         var handler = new TestHttpMessageHandler();
@@ -436,6 +487,21 @@ public class UT_NodeDiagnosticsDispatcher
                 ? HttpStatusCode.Accepted
                 : StatusCodes.Dequeue();
             return new HttpResponseMessage(statusCode);
+        }
+    }
+
+    private sealed class PerEndpointHttpMessageHandler(Func<HttpRequestMessage, HttpStatusCode> statusSelector) : HttpMessageHandler
+    {
+        private readonly List<string> _paths = [];
+
+        public Func<HttpRequestMessage, HttpStatusCode> StatusSelector { get; set; } = statusSelector;
+
+        public int CountFor(string path) => _paths.Count(p => p == path);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _paths.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(new HttpResponseMessage(StatusSelector(request)));
         }
     }
 }

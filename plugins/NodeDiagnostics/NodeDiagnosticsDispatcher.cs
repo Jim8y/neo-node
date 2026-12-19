@@ -38,6 +38,7 @@ internal sealed class NodeDiagnosticsDispatcher : IDisposable
     private uint? _lastObservedBlockHeight;
     private DateTimeOffset? _lastBlockAdvanceAt;
     private uint? _lastReportedConsensusStallHeight;
+    private readonly HashSet<int> _reportedConsensusStallSinkIndices = [];
 
     public NodeDiagnosticsDispatcher(NodeDiagnosticsSettings settings, Func<NeoSystem?> systemProvider)
         : this(settings, systemProvider, new HttpClient(), disposeClient: true) { }
@@ -151,12 +152,27 @@ internal sealed class NodeDiagnosticsDispatcher : IDisposable
     {
         var system = _systemProvider();
         var nodeState = GetNodeState(system, now);
-        if (!IsConsensusStallReportDue(nodeState)) return false;
-        var sent = await SendEventsAsync([NodeDiagnosticsEvent.ConsensusStall(_settings, system, nodeState)], cancellationToken).ConfigureAwait(false);
-        // Record the height only after a successful send, so the next tick retries a failed upload.
-        if (sent && nodeState.BlockHeight is { } blockHeight)
-            MarkConsensusStallReported(blockHeight);
-        return sent;
+        if (nodeState.BlockHeight is not { } blockHeight || nodeState.SecondsSinceLastBlockAdvance is null)
+            return false;
+        if (nodeState.SecondsSinceLastBlockAdvance.Value < _settings.ConsensusStallThresholdSeconds)
+            return false;
+
+        var events = new[] { NodeDiagnosticsEvent.ConsensusStall(_settings, system, nodeState) };
+        var pendingSinks = GetPendingConsensusStallSinks(blockHeight, events[0]);
+        if (pendingSinks.Length == 0) return false;
+
+        // Track delivery per sink so retrying a failing sink does not re-alert healthy sinks for the same height.
+        var allSucceeded = true;
+        foreach (var (sinkIndex, sink) in pendingSinks)
+        {
+            var sent = await SendToSinkAsync(sink, events, cancellationToken).ConfigureAwait(false);
+            if (sent)
+                MarkConsensusStallReported(blockHeight, sinkIndex);
+            else
+                allSucceeded = false;
+        }
+
+        return allSucceeded;
     }
 
     internal async Task<bool> SendEventsAsync(IReadOnlyList<NodeDiagnosticsEvent> events, CancellationToken cancellationToken)
@@ -389,29 +405,41 @@ internal sealed class NodeDiagnosticsDispatcher : IDisposable
             _lastObservedBlockHeight = blockHeight;
             _lastBlockAdvanceAt = timestamp;
             _lastReportedConsensusStallHeight = null;
+            _reportedConsensusStallSinkIndices.Clear();
         }
     }
 
-    private bool IsConsensusStallReportDue(NodeDiagnosticsNodeState nodeState)
+    private (int Index, NodeDiagnosticsSinkSettings Sink)[] GetPendingConsensusStallSinks(uint blockHeight, NodeDiagnosticsEvent consensusEvent)
     {
-        if (nodeState.BlockHeight is null || nodeState.SecondsSinceLastBlockAdvance is null)
-            return false;
-        if (nodeState.SecondsSinceLastBlockAdvance.Value < _settings.ConsensusStallThresholdSeconds)
-            return false;
+        if (!_settings.Enabled) return [];
 
         lock (_livenessLock)
         {
-            return _lastReportedConsensusStallHeight != nodeState.BlockHeight;
+            if (_lastReportedConsensusStallHeight != blockHeight)
+            {
+                _lastReportedConsensusStallHeight = blockHeight;
+                _reportedConsensusStallSinkIndices.Clear();
+            }
+
+            var pending = new List<(int Index, NodeDiagnosticsSinkSettings Sink)>();
+            for (var i = 0; i < _settings.Sinks.Count; i++)
+            {
+                var sink = _settings.Sinks[i];
+                if (sink.Enabled && sink.Accepts(consensusEvent) && !_reportedConsensusStallSinkIndices.Contains(i))
+                    pending.Add((i, sink));
+            }
+
+            return pending.ToArray();
         }
     }
 
-    private void MarkConsensusStallReported(uint blockHeight)
+    private void MarkConsensusStallReported(uint blockHeight, int sinkIndex)
     {
         lock (_livenessLock)
         {
             // A block persisted while the report was in flight resets the tracking.
-            if (_lastObservedBlockHeight == blockHeight)
-                _lastReportedConsensusStallHeight = blockHeight;
+            if (_lastObservedBlockHeight == blockHeight && _lastReportedConsensusStallHeight == blockHeight)
+                _reportedConsensusStallSinkIndices.Add(sinkIndex);
         }
     }
 
